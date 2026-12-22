@@ -1,439 +1,397 @@
-import asyncio
-import aiohttp
 import logging
-import json
-import socket
+import asyncio
 import info
-# 🔥 FIX: StopPropagation import kiya gaya hai Deep-Link ke liye
-from pyrogram import Client, filters, StopPropagation
+from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.errors import ChatAdminRequired, UserNotParticipant
 from database.users_chats_db import db
-from utils import temp
+from plugins.auto_poster import post_trending_poster 
 
 logger = logging.getLogger(__name__)
 
-# ==============================================================================
-# 🎭 REACTION CONFIGURATION (Screenshot Emojis)
-# ==============================================================================
-POSTER_REACTIONS = ["👍", "🔥", "❤️", "😍"]
+def get_mu_settings(group_settings):
+    default = {
+        'is_active': True,
+        'slots': {'1': None, '2': None, '3': None},
+        'group_link': None,
+        'footer': [] 
+    }
+    return group_settings.get('movie_update', default)
 
 # ==============================================================================
-# 🕵️ SMART ENGINE (Web Series + Movies + Mega-Hit Repeat + Kachra Filter)
+# 🔗 TUTORIAL LINK COMMAND (/tutorial link)
 # ==============================================================================
-
-async def get_fresh_or_mega_trending(posted_ids):
-    url = f"https://api.themoviedb.org/3/trending/all/day?api_key={info.TMDB_API_KEY}"
-    BANNED_TV_GENRES = [10766, 10764, 10767]
-    
-    timeout = aiohttp.ClientTimeout(total=30)
-    # 🔥 IPv4 Force Fix
-    connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    results = data.get("results", [])
-                    
-                    if results:
-                        valid_media = []
-                        for m in results:
-                            media_type = m.get("media_type")
-                            if media_type == "movie":
-                                valid_media.append(m)
-                            elif media_type == "tv":
-                                show_genres = m.get("genre_ids", [])
-                                if not any(banned_id in show_genres for banned_id in BANNED_TV_GENRES):
-                                    valid_media.append(m)
-
-                        if not valid_media:
-                            return None, False
-                            
-                        top_media = valid_media[0] 
-                        top_id = str(top_media["id"])
-                        
-                        if top_media.get("popularity", 0) > 800 and top_id not in posted_ids[-3:]:
-                            return top_media, True 
-                        
-                        fresh_media = [m for m in valid_media if str(m["id"]) not in posted_ids]
-                        if fresh_media:
-                            import random
-                            return random.choice(fresh_media), False
-                            
-        except Exception as e:
-            logger.error(f"TMDB Fetch Error: {e}")
-            
-    return None, False
-
-# ==============================================================================
-# ⚡ HELPER: ADD REACTIONS TO MESSAGE
-# ==============================================================================
-async def add_poster_reactions(client, chat_id, message_id):
-    try:
-        for emoji in POSTER_REACTIONS:
-            try:
-                await client.send_reaction(chat_id, message_id, emoji)
-                break 
-            except Exception:
-                continue
-    except Exception as e:
-        print(f"Failed to add reactions to {chat_id}: {e}")
-
-# ==============================================================================
-# 🧪 MANUAL POSTER (Used for /testpost & UI Test Button)
-# ==============================================================================
-
-async def post_trending_poster(client, custom_channel_id=None, group_chat_id=None):
-    # ✅ FIX: Ab ye UserChats DB ki global_settings se access karega
-    posted_data = await db.global_settings.find_one({"_id": "posted_movies"})
-    posted_ids = posted_data.get("ids", []) if posted_data else []
-
-    media, is_mega_hit = await get_fresh_or_mega_trending(posted_ids)
-    
-    if not media: 
-        url = f"https://api.themoviedb.org/3/trending/all/day?api_key={info.TMDB_API_KEY}"
-        connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), connector=connector) as session:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    results = data.get("results", [])
-                    if results:
-                        media = results[0]  
-                        is_mega_hit = False
-                    else:
-                        raise Exception("TMDB ne khali data bheja hai!")
-                else:
-                    raise Exception(f"TMDB Error Code: {resp.status}")
-
-    media_id = str(media['id'])
-    media_type = media.get('media_type', 'movie')
-    
-    detail_url = f"https://api.themoviedb.org/3/tv/{media_id}?api_key={info.TMDB_API_KEY}" if media_type == 'tv' else f"https://api.themoviedb.org/3/movie/{media_id}?api_key={info.TMDB_API_KEY}"
-
-    connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), connector=connector) as session:
-        async with session.get(detail_url) as resp:
-            details = await resp.json()
-
-    title = details.get("title") or details.get("name", "Unknown")
-    year = (details.get("release_date") or details.get("first_air_date", ""))[:4]
-    rating = round(details.get("vote_average", 0.0), 1)
-    genres = ", ".join([g["name"] for g in details.get("genres", [])])
-    poster_path = details.get("poster_path")
-    poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "https://graph.org/file/4d61886e61dfa37a25945.jpg"
-
-    type_tag = "#WEB_SERIES" if media_type == 'tv' else "#MOVIE"
-    header_tag = "🔥 STILL TRENDING" if is_mega_hit else "📥 New"
-
-    caption_html = (
-        f"{header_tag} {type_tag} Added\n\n"
-        f"✨ <b>TITLE :</b> <code>{title} {year}</code>\n"
-        f"───•✧•───\n\n"
-        f"🎭 <b>GENRES :</b> {genres if genres else 'Drama, Action'}\n"
-        f"📺 <b>OTT :</b> N/A\n"
-        f"🎞 <b>QUALITY :</b> HD\n"
-        f"🎧 <b>AUDIO :</b> Hindi\n"
-        f"🔥 <b>RATING :</b> {rating}\n\n"
-        f"───•✧•───"
-    )
-
-    second_bot = getattr(info, 'FILE_STORE_BOT', None)
-    if second_bot:
-        target_bot_username = second_bot.replace("@", "")
-    else:
-        target_bot_username = temp.U_NAME if hasattr(temp, 'U_NAME') and temp.U_NAME else "Search_Bot"
-
-    poster_token = getattr(info, 'POSTER_BOT_TOKEN', "")
-    if poster_token:
-        poster_token = poster_token.strip() # 🔥 Clean Token Spaces
-        
-    TARGET_CHANNEL = custom_channel_id if custom_channel_id else info.UPDATES_CHANNEL
-    
-    if not TARGET_CHANNEL: 
-        raise Exception("Info.py ya Group settings me koi Target Channel set nahi hai!")
-
-    buttons = [[InlineKeyboardButton("📥 Download Now", url=f"https://t.me/{target_bot_username}?start=")]]
-
-    if group_chat_id:
-        settings = await db.get_group_settings(group_chat_id)
-        mu_settings = settings.get('movie_update', {})
-        if mu_settings.get('group_link'):
-            buttons.append([InlineKeyboardButton("👥 Group", url=mu_settings['group_link'])])
-        footer_btns = mu_settings.get('footer', [])
-        if footer_btns:
-            buttons.append([InlineKeyboardButton(btn['text'], url=btn['url']) for btn in footer_btns])
-    
-    try:
-        if poster_token:
-            api_url = f"https://api.telegram.org/bot{poster_token}/sendPhoto"
-            raw_inline_keyboard = [[{"text": btn.text, "url": btn.url} for btn in row] for row in buttons]
-            payload = {
-                "chat_id": TARGET_CHANNEL, 
-                "photo": poster_url, 
-                "caption": caption_html,
-                "parse_mode": "HTML", 
-                "reply_markup": json.dumps({"inline_keyboard": raw_inline_keyboard})
-            }
-            timeout = aiohttp.ClientTimeout(total=60)
-            connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-                resp = await session.post(api_url, json=payload)
-                if resp.status != 200:
-                    err_msg = await resp.text()
-                    raise Exception(f"TELEGRAM ERROR: {err_msg}")
-        else:
-            caption_md = caption_html.replace("<b>", "**").replace("</b>", "**")
-            sent_msg = await client.send_photo(chat_id=TARGET_CHANNEL, photo=poster_url, caption=caption_md, reply_markup=InlineKeyboardMarkup(buttons))
-            if sent_msg:
-                asyncio.create_task(add_poster_reactions(client, TARGET_CHANNEL, sent_msg.id))
-        return True
-    except Exception as e:
-        print(f"❌ Test Post Error: {e}")
-        raise e
-
-# ==============================================================================
-# 🔗 DEEP-LINK CATCHER (Main Bot se aane wala Test Post)
-# ==============================================================================
-@Client.on_message(filters.command("start") & filters.private, group=-1)
-async def deep_link_test_post(client, message):
-    if len(message.command) > 1 and message.command[1].startswith("testpost_"):
-        # 🔥 FIX: Yahan se ADMIN check hata diya gaya hai taaki redirect directly kaam kare!
-        chat_id = int(message.command[1].split("_")[1])
-        m = await message.reply("⏳ Command received from Main Bot! Running Test Post...")
-        
-        try:
-            settings = await db.get_group_settings(chat_id)
-            mu = settings.get('movie_update', {})
-            active_channels = [ch for ch in mu.get('slots', {}).values() if ch is not None]
-            
-            if not active_channels:
-                await m.edit("❌ No slots set! Pehle Group Settings me channel add karein.")
-                raise StopPropagation
-                
-            success_count = 0
-            error_logs = ""
-            for channel in active_channels:
-                try:
-                    await post_trending_poster(client, custom_channel_id=channel, group_chat_id=chat_id)
-                    success_count += 1
-                except Exception as e:
-                    error_logs += f"\n• `{channel}`: {str(e)}"
-                    
-            if success_count > 0:
-                await m.edit(f"✅ **Test successful!**\nPosted to {success_count}/{len(active_channels)} channel(s) from Database.")
-            else:
-                await m.edit(f"❌ **Test Failed!**\n{error_logs}")
-                
-        except Exception as e:
-            await m.edit(f"❌ **Error:** {e}")
-            
-        raise StopPropagation # Ye code ko dusre normal /start trigger hone se rok dega
-
-# ==============================================================================
-# 🎮 MANUAL COMMANDS (/post Pushpa)
-# ==============================================================================
-
-@Client.on_message(filters.command("testpost") & filters.user(info.ADMINS))
-async def force_test_post(client, message):
-    m = await message.reply("⏳ TMDB se movie data nikal raha hoon, wait kijiye...")
-    try:
-        await post_trending_poster(client)
-        await m.edit("✅ **Test Post Run!** Check your channel.")
-    except Exception as e:
-        await m.edit(f"❌ **Error:**\n`{e}`")
-
-@Client.on_message(filters.command("post") & filters.user(info.ADMINS))
-async def manual_post_movie(client, message):
+@Client.on_message(filters.command("tutorial") & filters.user(info.ADMINS))
+async def set_tutorial_link(client, message):
     if len(message.command) < 2:
-        return await message.reply("⚠️ **Sahi syntax:** `/post Movie Name`\nJaise: `/post Pushpa`")
+        return await message.reply("⚠️ **Sahi syntax:** `/tutorial https://t.me/your_channel`")
+    
+    new_link = message.text.split(" ", 1)[1].strip()
+    if not new_link.startswith("http"):
+        return await message.reply("❌ Link `http://` ya `https://` se start hona chahiye.")
         
-    query = message.text.split(" ", 1)[1]
-    wait_msg = await message.reply(f"⏳ '{query}' dhoondh raha hoon...")
-    
-    search_url = f"https://api.themoviedb.org/3/search/multi?api_key={info.TMDB_API_KEY}&query={query}"
-    
-    timeout = aiohttp.ClientTimeout(total=30)
-    connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        async with session.get(search_url) as resp:
-            data = await resp.json()
-            results = data.get("results", [])
-            if not results: return await wait_msg.edit("❌ Aisi koi movie/series nahi mili.")
-                
-            media = next((m for m in results if m.get("media_type") in ["movie", "tv"]), None)
-            if not media: return await wait_msg.edit("❌ Koi valid movie nahi mili.")
-                
-            media_id = str(media['id'])
-            media_type = media.get('media_type', 'movie')
-            detail_url = f"https://api.themoviedb.org/3/tv/{media_id}?api_key={info.TMDB_API_KEY}" if media_type == 'tv' else f"https://api.themoviedb.org/3/movie/{media_id}?api_key={info.TMDB_API_KEY}"
-            
-            async with session.get(detail_url) as detail_resp:
-                details = await detail_resp.json()
-                
-    title = details.get("title") or details.get("name", "Unknown")
-    year = (details.get("release_date") or details.get("first_air_date", ""))[:4]
-    rating = round(details.get("vote_average", 0.0), 1)
-    genres = ", ".join([g["name"] for g in details.get("genres", [])])
-    poster_path = details.get("poster_path")
-    poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "https://graph.org/file/4d61886e61dfa37a25945.jpg"
-    type_tag = "#WEB_SERIES" if media_type == 'tv' else "#MOVIE"
+    # ✅ FIX: Ab ye UserChats DB ki global_settings collection me save hoga
+    await db.global_settings.update_one({"_id": "global_settings"}, {"$set": {"mu_tutorial": new_link}}, upsert=True)
+    await message.reply(f"✅ **Tutorial link updated successfully!**\n\nNaya link: {new_link}")
 
-    caption_html = (
-        f"📥 New {type_tag} Added\n\n"
-        f"✨ <b>TITLE :</b> <code>{title} {year}</code>\n"
-        f"───•✧•───\n\n"
-        f"🎭 <b>GENRES :</b> {genres if genres else 'Drama, Action'}\n"
-        f"📺 <b>OTT :</b> N/A\n"
-        f"🎞 <b>QUALITY :</b> HD\n"
-        f"🎧 <b>AUDIO :</b> Hindi\n"
-        f"🔥 <b>RATING :</b> {rating}\n\n"
-        f"───•✧•───"
+# ==============================================================================
+# MAIN MENU
+# ==============================================================================
+@Client.on_callback_query(filters.regex(r"^mu_main#"))
+async def mu_main_menu(client, query):
+    chat_id = int(query.data.split("#")[1])
+    settings = await db.get_group_settings(chat_id)
+    mu = get_mu_settings(settings)
+    
+    active_slots = sum(1 for v in mu['slots'].values() if v is not None)
+    status_txt = "✅ Activated" if mu['is_active'] else "❌ Deactivated"
+    slots_txt = f"✅ {active_slots}/3 Slots Set" if active_slots > 0 else "❌ Not Set"
+    grp_txt = "✅ Set" if mu['group_link'] else "❌ Not Set"
+    footer_txt = f"✅ {len(mu['footer'])} Set" if mu['footer'] else "❌ Not Set"
+
+    text = (
+        "**🎬 Movie Update Settings**\n\n"
+        "**✨ Benefits:**\n"
+        "• Increases channel engagement\n"
+        "• Posts automatically trending movies\n"
+        "• Helps you to increase your daily views\n\n"
+        f"**Current Status:** {status_txt}\n"
+        f"**Post Channels:** {slots_txt}\n"
+        f"**Group Link:** {grp_txt}\n"
+        f"**Footer Button:** {footer_txt}"
     )
 
-    second_bot = getattr(info, 'FILE_STORE_BOT', None)
-    if second_bot:
-        target_bot_username = second_bot.replace("@", "")
-    else:
-        target_bot_username = temp.U_NAME if hasattr(temp, 'U_NAME') and temp.U_NAME else "Search_Bot"
+    # 🔥 FIX: Fetch Tutorial Link from global_settings
+    global_data = await db.global_settings.find_one({"_id": "global_settings"})
+    # Default link agar DB me set nahi hai
+    tutorial_link = global_data.get("mu_tutorial", "https://t.me/how_to_download_watch_88") if global_data else "https://t.me/how_to_download_watch_88"
 
-    poster_token = getattr(info, 'POSTER_BOT_TOKEN', "")
-    if poster_token:
-        poster_token = poster_token.strip()
-        
-    TARGET_CHANNEL = getattr(info, 'UPDATES_CHANNEL', None)
-
-    if not TARGET_CHANNEL: return await wait_msg.edit("❌ **Error:** info.py me UPDATES_CHANNEL nahi hai.")
-
-    try:
-        if poster_token:
-            api_url = f"https://api.telegram.org/bot{poster_token}/sendPhoto"
-            payload = {
-                "chat_id": TARGET_CHANNEL, "photo": poster_url, "caption": caption_html, "parse_mode": "HTML",
-                "reply_markup": json.dumps({"inline_keyboard": [[{"text": "📥 Download Now", "url": f"https://t.me/{target_bot_username}?start="}]]})
-            }
-            timeout_api = aiohttp.ClientTimeout(total=60)
-            connector_api = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
-            async with aiohttp.ClientSession(timeout=timeout_api, connector=connector_api) as session: 
-                resp = await session.post(api_url, json=payload)
-                if resp.status != 200:
-                    err_msg = await resp.text()
-                    raise Exception(f"TELEGRAM ERROR: {err_msg}")
-        else:
-            caption_md = caption_html.replace("<b>", "**").replace("</b>", "**")
-            buttons = [[InlineKeyboardButton("📥 Download Now", url=f"https://t.me/{target_bot_username}?start=")]]
-            sent_msg = await client.send_photo(chat_id=TARGET_CHANNEL, photo=poster_url, caption=caption_md, reply_markup=InlineKeyboardMarkup(buttons))
-            if sent_msg:
-                asyncio.create_task(add_poster_reactions(client, TARGET_CHANNEL, sent_msg.id))
-            
-        await wait_msg.edit(f"✅ **SUCCESS:** '{title}' manual post done!")
-    except Exception as e:
-        await wait_msg.edit(f"❌ **ERROR:** `{e}`")
+    btn = [
+        [InlineKeyboardButton("📝 Set Post Chat", callback_data=f"mu_slots#{chat_id}")],
+        [InlineKeyboardButton("🔗 Set Group Link", callback_data=f"mu_group#{chat_id}"),
+         InlineKeyboardButton("🔘 Set Footer Button", callback_data=f"mu_footer#{chat_id}")],
+        [InlineKeyboardButton("🔴 Deactivate" if mu['is_active'] else "🟢 Activate", callback_data=f"mu_toggle#{chat_id}"),
+         InlineKeyboardButton("🧪 Test", callback_data=f"mu_test#{chat_id}")],
+        # ✅ FIX: Tutorial button ab URL wala ho gaya hai!
+        [InlineKeyboardButton("📖 Tutorial", url=tutorial_link)],
+        # ⚠️ NOTE: Agar Back button abhi bhi kaam nahi kar raha, toh "group_settings#" ko apni main file ke code se change karein.
+        [InlineKeyboardButton("🔙 Back to Group Settings", callback_data=f"set_main#{chat_id}")]
+    ]
+    await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(btn))
 
 # ==============================================================================
-# ⏱️ THE MASTER BROADCAST LOOP
+# SLOTS MENU
 # ==============================================================================
-
-async def start_auto_poster(client):
-    await asyncio.sleep(60) 
+@Client.on_callback_query(filters.regex(r"^mu_slots#"))
+async def mu_slots_menu(client, query):
+    chat_id = int(query.data.split("#")[1])
+    settings = await db.get_group_settings(chat_id)
+    mu = get_mu_settings(settings)
     
     poster_token = getattr(info, 'POSTER_BOT_TOKEN', "")
     my_token = getattr(info, 'BOT_TOKEN', "")
     
     if poster_token and poster_token.strip() != my_token.strip():
-        print("🛑 [Auto-Poster] Main Bot will skip TMDB loop. Second Bot will handle it independently.")
-        return 
-
-    print("🎬 [Auto-Poster] Poster Engine Activated on this Bot!")
-
-    while True:
-        try:
-            # ✅ FIX: Fetching from UserChats DB
-            posted_data = await db.global_settings.find_one({"_id": "posted_movies"})
-            posted_ids = posted_data.get("ids", []) if posted_data else []
-
-            media, is_mega_hit = await get_fresh_or_mega_trending(posted_ids)
-            
-            if media:
-                media_id = str(media['id'])
-                media_type = media.get('media_type', 'movie')
-                
-                detail_url = f"https://api.themoviedb.org/3/tv/{media_id}?api_key={info.TMDB_API_KEY}" if media_type == 'tv' else f"https://api.themoviedb.org/3/movie/{media_id}?api_key={info.TMDB_API_KEY}"
-                
-                timeout = aiohttp.ClientTimeout(total=30)
-                connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
-                async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-                    async with session.get(detail_url) as resp:
-                        details = await resp.json()
-
-                title = details.get("title") or details.get("name", "Unknown")
-                year = (details.get("release_date") or details.get("first_air_date", ""))[:4]
-                rating = round(details.get("vote_average", 0.0), 1)
-                genres = ", ".join([g["name"] for g in details.get("genres", [])])
-                poster_path = details.get("poster_path")
-                poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "https://graph.org/file/4d61886e61dfa37a25945.jpg"
-
-                type_tag = "#WEB_SERIES" if media_type == 'tv' else "#MOVIE"
-                header_tag = "🔥 STILL TRENDING" if is_mega_hit else "📥 New"
-                
-                caption_html = (
-                    f"{header_tag} {type_tag} Added\n\n"
-                    f"✨ <b>TITLE :</b> <code>{title} {year}</code>\n"
-                    f"───•✧•───\n\n"
-                    f"🎭 <b>GENRES :</b> {genres if genres else 'Drama, Action'}\n"
-                    f"📺 <b>OTT :</b> N/A\n"
-                    f"🎞 <b>QUALITY :</b> HD\n"
-                    f"🎧 <b>AUDIO :</b> Hindi\n"
-                    f"🔥 <b>RATING :</b> {rating}\n\n"
-                    f"───•✧•───"
-                )
-
-                second_bot_username = getattr(info, 'FILE_STORE_BOT', None)
-                target_bot = second_bot_username.replace("@", "") if second_bot_username else (temp.U_NAME if hasattr(temp, 'U_NAME') and temp.U_NAME else "Search_Bot")
-                
-                buttons = [[InlineKeyboardButton("📥 Download Now", url=f"https://t.me/{target_bot}?start=")]]
-
-                async def broadcast_msg(channel_id, custom_btns):
-                    try:
-                        sent_msg = await client.send_photo(
-                            chat_id=channel_id, 
-                            photo=poster_url, 
-                            caption=caption_html.replace("<b>", "**").replace("</b>", "**"), 
-                            reply_markup=InlineKeyboardMarkup(custom_btns)
-                        )
-                        print(f"🚀 Broadcasted to {channel_id}")
-                        if sent_msg:
-                            asyncio.create_task(add_poster_reactions(client, channel_id, sent_msg.id))
-                            
-                    except Exception as e:
-                        print(f"❌ Post Failed for {channel_id}: {e}")
-
-                if getattr(info, 'UPDATES_CHANNEL', None):
-                    await broadcast_msg(info.UPDATES_CHANNEL, buttons)
-
-                async for group in db.groups.find({}):
-                    mu = group.get('movie_update', {})
-                    if mu.get('is_active'):
-                        slots = mu.get('slots', {})
-                        active_chs = [ch for ch in slots.values() if ch]
-                        
-                        grp_buttons = list(buttons) 
-                        if mu.get('group_link'):
-                            grp_buttons.append([InlineKeyboardButton("👥 Group", url=mu['group_link'])])
-                        if mu.get('footer'):
-                            grp_buttons.append([InlineKeyboardButton(btn['text'], url=btn['url']) for btn in mu['footer']])
-
-                        for ch in active_chs:
-                            await asyncio.sleep(2) 
-                            await broadcast_msg(ch, grp_buttons)
-
-                if media_id not in posted_ids: posted_ids.append(media_id)
-                if len(posted_ids) > 50: posted_ids.pop(0)
-                
-                # ✅ FIX: Updating UserChats DB
-                await db.global_settings.update_one({"_id": "posted_movies"}, {"$set": {"ids": posted_ids}}, upsert=True)
-
-        except Exception as e:
-            print(f"Poster Loop Error: {e}")
+        bot_username = getattr(info, 'FILE_STORE_BOT', "Poster_Bot").replace("@", "")
+        bot_username = f"@{bot_username}"
+    else:
+        bot_username = f"@{client.me.username}"
         
-        await asyncio.sleep(3600)
+    text = (
+        "**📝 Set Post Chats (Maximum 3)**\n\n"
+        f"🤖 **Posting Bot:** {bot_username}\n\n"
+        "**Current Slots:**\n"
+        f"**Slot 1 :** `{mu['slots']['1'] or 'Not Set'}`\n"
+        f"**Slot 2 :** `{mu['slots']['2'] or 'Not Set'}`\n"
+        f"**Slot 3 :** `{mu['slots']['3'] or 'Not Set'}`"
+    )
+
+    btn = []
+    for i in range(1, 4):
+        slot_key = str(i)
+        if mu['slots'][slot_key]:
+            btn.append([InlineKeyboardButton(f"✏️ Edit Slot {i}", callback_data=f"mu_setslot#{i}#{chat_id}"),
+                        InlineKeyboardButton(f"🗑️ Clear {i}", callback_data=f"mu_clearslot#{i}#{chat_id}")])
+        else:
+            btn.append([InlineKeyboardButton(f"➕ Set Slot {i}", callback_data=f"mu_setslot#{i}#{chat_id}")])
+            
+    btn.append([InlineKeyboardButton("🔙 Back", callback_data=f"mu_main#{chat_id}")])
+    await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(btn))
+
+@Client.on_callback_query(filters.regex(r"^mu_setslot#"))
+async def mu_ask_slot(client, query):
+    _, slot, chat_id = query.data.split("#")
+    chat_id = int(chat_id)
+    
+    poster_token = getattr(info, 'POSTER_BOT_TOKEN', "")
+    my_token = getattr(info, 'BOT_TOKEN', "")
+    
+    if poster_token and poster_token.strip() != my_token.strip():
+        bot_username = getattr(info, 'FILE_STORE_BOT', "Poster_Bot").replace("@", "")
+        bot_username = f"@{bot_username}"
+    else:
+        bot_username = f"@{client.me.username}"
+
+    text = (
+        f"**Set Post Chat Slot {slot}**\n\n"
+        "Please send the Chat ID where you want to post movie updates.\n\n"
+        "**⚠️ Requirements:**\n"
+        f"• 🤖 **This is Posting Bot:** {bot_username}\n"
+        f"• Make sure to make **{bot_username}** an Admin in that channel/group.\n"
+        "• It needs **'Post Messages'** permission.\n"
+        "• Send the numeric chat ID (e.g., `-1001234567890`)\n\n"
+        "_Send the ID now in this chat..._"
+    )
+    
+    btn = [[InlineKeyboardButton("❌ Cancel", callback_data=f"mu_slots#{chat_id}")]]
+    await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(btn))
+    
+    try:
+        msg = await client.listen(chat_id=query.message.chat.id, user_id=query.from_user.id, timeout=60)
+        if msg.text:
+            channel_id_str = msg.text.strip()
+            
+            try: 
+                target_channel = int(channel_id_str)
+            except ValueError: 
+                await msg.reply("❌ Invalid ID! Numeric ID bhejein (e.g., `-100123...`).")
+                query.data = f"mu_slots#{chat_id}"
+                return await mu_slots_menu(client, query)
+                
+            wait_msg = await msg.reply("⏳ Checking Admin Permissions...")
+            
+            if not poster_token or poster_token.strip() == my_token.strip():
+                try:
+                    member = await client.get_chat_member(target_channel, client.me.id)
+                    if not member.privileges or not member.privileges.can_post_messages:
+                        await wait_msg.edit(f"❌ **{bot_username}** is admin but lacks 'Post Messages' permission.")
+                        query.data = f"mu_slots#{chat_id}"
+                        return await mu_slots_menu(client, query)
+                except ChatAdminRequired: 
+                    await wait_msg.edit(f"❌ Error: Please make **{bot_username}** admin first!")
+                    query.data = f"mu_slots#{chat_id}"
+                    return await mu_slots_menu(client, query)
+                except Exception as e: 
+                    await wait_msg.edit(f"❌ Error: Channel nahi mila.\n`{e}`")
+                    query.data = f"mu_slots#{chat_id}"
+                    return await mu_slots_menu(client, query)
+
+            settings = await db.get_group_settings(chat_id)
+            mu = get_mu_settings(settings)
+            mu['slots'][str(slot)] = target_channel
+            settings['movie_update'] = mu
+            await db.update_group_settings(chat_id, settings)
+            
+            btn = [[InlineKeyboardButton("🔙 Back to Slots", callback_data=f"mu_slots#{chat_id}")]]
+            await wait_msg.edit(f"✅ **Slot {slot} set successfully!**\nChat ID: `{target_channel}`", reply_markup=InlineKeyboardMarkup(btn))
+            
+    except asyncio.TimeoutError:
+        pass
+
+@Client.on_callback_query(filters.regex(r"^mu_clearslot#"))
+async def mu_clear_slot(client, query):
+    _, slot, chat_id = query.data.split("#")
+    settings = await db.get_group_settings(int(chat_id))
+    mu = get_mu_settings(settings)
+    mu['slots'][str(slot)] = None
+    settings['movie_update'] = mu
+    await db.update_group_settings(int(chat_id), settings)
+    await query.answer(f"✅ Slot {slot} Cleared!", show_alert=True)
+    
+    query.data = f"mu_slots#{chat_id}"
+    await mu_slots_menu(client, query)
+
+# ==============================================================================
+# GROUP LINK MENU
+# ==============================================================================
+@Client.on_callback_query(filters.regex(r"^mu_group#"))
+async def mu_group_ask(client, query):
+    chat_id = int(query.data.split("#")[1])
+    text = (
+        "**🔗 Set Group Link**\n\n"
+        "Please send your Group Link.\n"
+        "_(It must start with http:// or https://)_\n\n"
+        "To remove the link, send `clear` or `0`."
+    )
+    btn = [[InlineKeyboardButton("❌ Cancel", callback_data=f"mu_main#{chat_id}")]]
+    await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(btn))
+    
+    try:
+        msg = await client.listen(chat_id=query.message.chat.id, user_id=query.from_user.id, timeout=60)
+        if msg.text:
+            link = msg.text.strip()
+            settings = await db.get_group_settings(chat_id)
+            mu = get_mu_settings(settings)
+            
+            if link.lower() in ['0', 'clear', 'none']:
+                mu['group_link'] = None
+                msg_txt = "✅ Group Link removed successfully!"
+            else:
+                if not link.startswith("http"):
+                    await msg.reply("❌ Invalid Link! Link must start with http:// or https://")
+                    query.data = f"mu_main#{chat_id}"
+                    return await mu_main_menu(client, query)
+                mu['group_link'] = link
+                msg_txt = f"✅ Group Link saved!\nLink: {link}"
+                
+            settings['movie_update'] = mu
+            await db.update_group_settings(chat_id, settings)
+            btn = [[InlineKeyboardButton("🔙 Back to Menu", callback_data=f"mu_main#{chat_id}")]]
+            await msg.reply(msg_txt, reply_markup=InlineKeyboardMarkup(btn))
+    except asyncio.TimeoutError:
+        pass
+
+# ==============================================================================
+# FOOTER BUTTONS MENU
+# ==============================================================================
+@Client.on_callback_query(filters.regex(r"^mu_footer#"))
+async def mu_footer_menu(client, query):
+    chat_id = int(query.data.split("#")[1])
+    settings = await db.get_group_settings(chat_id)
+    mu = get_mu_settings(settings)
+    footers = mu.get('footer', [])
+    
+    text = "**🔘 Set Footer Button**\n\nHer post ke saath ye buttons aayenge. Aap Max 2 buttons add kr skte hai.\n\n**Current Buttons:**\n"
+    if not footers:
+        text += "None\n"
+    else:
+        for i, f in enumerate(footers, 1):
+            text += f"{i}. [{f['text']}]({f['url']})\n"
+            
+    btn = []
+    if len(footers) < 2:
+        btn.append([InlineKeyboardButton("➕ Add Button", callback_data=f"mu_addfooter#{chat_id}")])
+    if footers:
+        btn.append([InlineKeyboardButton("🗑️ Clear All Buttons", callback_data=f"mu_clearfooter#{chat_id}")])
+    btn.append([InlineKeyboardButton("🔙 Back", callback_data=f"mu_main#{chat_id}")])
+    
+    await query.message.edit_text(text, disable_web_page_preview=True, reply_markup=InlineKeyboardMarkup(btn))
+
+@Client.on_callback_query(filters.regex(r"^mu_addfooter#"))
+async def mu_addfooter_ask(client, query):
+    chat_id = int(query.data.split("#")[1])
+    text = (
+        "**🔘 Add Footer Button**\n\n"
+        "Please send the button details in this format:\n"
+        "`Button Name | https://yourlink.com`\n\n"
+        "**Example:**\n"
+        "`Join Channel | https://t.me/filmy_studioo`"
+    )
+    btn = [[InlineKeyboardButton("❌ Cancel", callback_data=f"mu_footer#{chat_id}")]]
+    await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(btn))
+    
+    try:
+        msg = await client.listen(chat_id=query.message.chat.id, user_id=query.from_user.id, timeout=60)
+        if msg.text:
+            btn_data = msg.text.strip()
+            
+            if "|" not in btn_data:
+                await msg.reply("❌ Invalid Format!\nPlease use `Name | Link` format.")
+                query.data = f"mu_footer#{chat_id}"
+                return await mu_footer_menu(client, query)
+                
+            text_part, url_part = btn_data.split("|", 1)
+            text_part = text_part.strip()
+            url_part = url_part.strip()
+            
+            if not url_part.startswith("http"):
+                await msg.reply("❌ Invalid URL! Must start with http:// or https://")
+                query.data = f"mu_footer#{chat_id}"
+                return await mu_footer_menu(client, query)
+                
+            settings = await db.get_group_settings(chat_id)
+            mu = get_mu_settings(settings)
+            
+            mu['footer'].append({'text': text_part, 'url': url_part})
+            settings['movie_update'] = mu
+            await db.update_group_settings(chat_id, settings)
+            
+            btn = [[InlineKeyboardButton("🔙 Back to Footers", callback_data=f"mu_footer#{chat_id}")]]
+            await msg.reply(f"✅ Button Added: **{text_part}**", reply_markup=InlineKeyboardMarkup(btn))
+    except asyncio.TimeoutError:
+        pass
+
+@Client.on_callback_query(filters.regex(r"^mu_clearfooter#"))
+async def mu_clearfooter(client, query):
+    chat_id = int(query.data.split("#")[1])
+    settings = await db.get_group_settings(chat_id)
+    mu = get_mu_settings(settings)
+    mu['footer'] = []
+    settings['movie_update'] = mu
+    await db.update_group_settings(chat_id, settings)
+    await query.answer("✅ All Footer Buttons Cleared!", show_alert=True)
+    query.data = f"mu_footer#{chat_id}"
+    await mu_footer_menu(client, query)
+
+# ==============================================================================
+# TEST & TOGGLES 
+# ==============================================================================
+@Client.on_callback_query(filters.regex(r"^mu_test#"))
+async def mu_test_post(client, query):
+    chat_id = int(query.data.split("#")[1])
+    settings = await db.get_group_settings(chat_id)
+    mu = get_mu_settings(settings)
+    
+    poster_token = getattr(info, 'POSTER_BOT_TOKEN', "")
+    my_token = getattr(info, 'BOT_TOKEN', "")
+    
+    if poster_token and poster_token.strip() != my_token.strip():
+        second_bot_username = getattr(info, 'FILE_STORE_BOT', "Poster_Bot").replace("@", "")
+        url = f"https://t.me/{second_bot_username}?start=testpost_{chat_id}"
+        
+        text = (
+            f"🤖 **Bot Redirect System**\n\n"
+            f"Kyunki poster posting ka kaam **@{second_bot_username}** handle kar raha hai, isliye Test Post wahi karega.\n\n"
+            f"👉 Niche diye button par click karein. Ye aapko dusre bot par le jayega aur wahan automatic test run ho jayega!"
+        )
+        btn = [
+            [InlineKeyboardButton("🚀 Run Test on Poster Bot", url=url)],
+            [InlineKeyboardButton("🔙 Back", callback_data=f"mu_main#{chat_id}")]
+        ]
+        return await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(btn))
+
+    active_channels = [ch for ch in mu['slots'].values() if ch is not None]
+    if not active_channels:
+        return await query.answer("❌ No slots set! Pehle koi channel add karein.", show_alert=True)
+        
+    await query.message.edit_text("⏳ Running Test Post...", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data=f"mu_main#{chat_id}")]]))
+    
+    success_count = 0
+    error_logs = ""
+    for channel in active_channels:
+        try:
+            await post_trending_poster(client, custom_channel_id=channel, group_chat_id=chat_id) 
+            success_count += 1
+        except Exception as e:
+            logger.error(f"Test post failed for {channel}: {e}")
+            error_logs += f"\n• `{channel}`: {str(e)}"
+            
+    bot_username = client.me.username if client.me else "Bot"
+    btn = [[InlineKeyboardButton("🔙 Back", callback_data=f"mu_main#{chat_id}")]]
+    
+    if success_count > 0:
+        success_msg = (
+            f"✅ **Test successful!**\n"
+            f"Posted to {success_count}/{len(active_channels)} channel(s).\n\n"
+            f"🤖 **Posting Bot:** `@{bot_username}`\n"
+            f"⚠️ **Note:** Make sure I am Admin in the channel to post successfully in the future!"
+        )
+        await query.message.edit_text(success_msg, reply_markup=InlineKeyboardMarkup(btn))
+    else:
+        fail_msg = (
+            f"❌ **Test Failed!**\n\n"
+            f"🤖 **Posting Bot:** `@{bot_username}`\n"
+            f"⚠️ **Note:** Make sure I am Admin with 'Post Messages' rights in the channel!\n\n"
+            f"**Error Logs:**\n{error_logs}"
+        )
+        await query.message.edit_text(fail_msg, reply_markup=InlineKeyboardMarkup(btn))
+
+@Client.on_callback_query(filters.regex(r"^mu_toggle#"))
+async def mu_toggle_status(client, query):
+    chat_id = int(query.data.split("#")[1])
+    settings = await db.get_group_settings(chat_id)
+    mu = get_mu_settings(settings)
+    mu['is_active'] = not mu['is_active']
+    settings['movie_update'] = mu
+    await db.update_group_settings(chat_id, settings)
+    await mu_main_menu(client, query)
