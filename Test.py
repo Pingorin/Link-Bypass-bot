@@ -1,568 +1,439 @@
-import motor.motor_asyncio
-import time
-import datetime
-from info import USER_DB_URI, DATABASE_NAME
-from cachetools import TTLCache # 🔥 RAM Cache Fix
+import asyncio
+import aiohttp
+import logging
+import json
+import socket
+import info
+# 🔥 FIX: StopPropagation import kiya gaya hai Deep-Link ke liye
+from pyrogram import Client, filters, StopPropagation
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from database.users_chats_db import db
+from utils import temp
 
-# ✅ 24 Hours (86400 seconds) RAM Cache
-SETTINGS_CACHE = TTLCache(maxsize=10000, ttl=86400)
+logger = logging.getLogger(__name__)
 
-class UserChatDB:
-    def __init__(self, uri, database_name):
-        # ✅ Connection Pooling Optimization
-        if "minPoolSize" not in uri:
-            if "?" in uri:
-                uri += "&minPoolSize=10&maxPoolSize=100"
+# ==============================================================================
+# 🎭 REACTION CONFIGURATION (Screenshot Emojis)
+# ==============================================================================
+POSTER_REACTIONS = ["👍", "🔥", "❤️", "😍"]
+
+# ==============================================================================
+# 🕵️ SMART ENGINE (Web Series + Movies + Mega-Hit Repeat + Kachra Filter)
+# ==============================================================================
+
+async def get_fresh_or_mega_trending(posted_ids):
+    url = f"https://api.themoviedb.org/3/trending/all/day?api_key={info.TMDB_API_KEY}"
+    BANNED_TV_GENRES = [10766, 10764, 10767]
+    
+    timeout = aiohttp.ClientTimeout(total=30)
+    # 🔥 IPv4 Force Fix
+    connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        try:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    results = data.get("results", [])
+                    
+                    if results:
+                        valid_media = []
+                        for m in results:
+                            media_type = m.get("media_type")
+                            if media_type == "movie":
+                                valid_media.append(m)
+                            elif media_type == "tv":
+                                show_genres = m.get("genre_ids", [])
+                                if not any(banned_id in show_genres for banned_id in BANNED_TV_GENRES):
+                                    valid_media.append(m)
+
+                        if not valid_media:
+                            return None, False
+                            
+                        top_media = valid_media[0] 
+                        top_id = str(top_media["id"])
+                        
+                        if top_media.get("popularity", 0) > 800 and top_id not in posted_ids[-3:]:
+                            return top_media, True 
+                        
+                        fresh_media = [m for m in valid_media if str(m["id"]) not in posted_ids]
+                        if fresh_media:
+                            import random
+                            return random.choice(fresh_media), False
+                            
+        except Exception as e:
+            logger.error(f"TMDB Fetch Error: {e}")
+            
+    return None, False
+
+# ==============================================================================
+# ⚡ HELPER: ADD REACTIONS TO MESSAGE
+# ==============================================================================
+async def add_poster_reactions(client, chat_id, message_id):
+    try:
+        for emoji in POSTER_REACTIONS:
+            try:
+                await client.send_reaction(chat_id, message_id, emoji)
+                break 
+            except Exception:
+                continue
+    except Exception as e:
+        print(f"Failed to add reactions to {chat_id}: {e}")
+
+# ==============================================================================
+# 🧪 MANUAL POSTER (Used for /testpost & UI Test Button)
+# ==============================================================================
+
+async def post_trending_poster(client, custom_channel_id=None, group_chat_id=None):
+    # ✅ FIX: Ab ye UserChats DB ki global_settings se access karega
+    posted_data = await db.global_settings.find_one({"_id": "posted_movies"})
+    posted_ids = posted_data.get("ids", []) if posted_data else []
+
+    media, is_mega_hit = await get_fresh_or_mega_trending(posted_ids)
+    
+    if not media: 
+        url = f"https://api.themoviedb.org/3/trending/all/day?api_key={info.TMDB_API_KEY}"
+        connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), connector=connector) as session:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    results = data.get("results", [])
+                    if results:
+                        media = results[0]  
+                        is_mega_hit = False
+                    else:
+                        raise Exception("TMDB ne khali data bheja hai!")
+                else:
+                    raise Exception(f"TMDB Error Code: {resp.status}")
+
+    media_id = str(media['id'])
+    media_type = media.get('media_type', 'movie')
+    
+    detail_url = f"https://api.themoviedb.org/3/tv/{media_id}?api_key={info.TMDB_API_KEY}" if media_type == 'tv' else f"https://api.themoviedb.org/3/movie/{media_id}?api_key={info.TMDB_API_KEY}"
+
+    connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), connector=connector) as session:
+        async with session.get(detail_url) as resp:
+            details = await resp.json()
+
+    title = details.get("title") or details.get("name", "Unknown")
+    year = (details.get("release_date") or details.get("first_air_date", ""))[:4]
+    rating = round(details.get("vote_average", 0.0), 1)
+    genres = ", ".join([g["name"] for g in details.get("genres", [])])
+    poster_path = details.get("poster_path")
+    poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "https://graph.org/file/4d61886e61dfa37a25945.jpg"
+
+    type_tag = "#WEB_SERIES" if media_type == 'tv' else "#MOVIE"
+    header_tag = "🔥 STILL TRENDING" if is_mega_hit else "📥 New"
+
+    caption_html = (
+        f"{header_tag} {type_tag} Added\n\n"
+        f"✨ <b>TITLE :</b> <code>{title} {year}</code>\n"
+        f"───•✧•───\n\n"
+        f"🎭 <b>GENRES :</b> {genres if genres else 'Drama, Action'}\n"
+        f"📺 <b>OTT :</b> N/A\n"
+        f"🎞 <b>QUALITY :</b> HD\n"
+        f"🎧 <b>AUDIO :</b> Hindi\n"
+        f"🔥 <b>RATING :</b> {rating}\n\n"
+        f"───•✧•───"
+    )
+
+    second_bot = getattr(info, 'FILE_STORE_BOT', None)
+    if second_bot:
+        target_bot_username = second_bot.replace("@", "")
+    else:
+        target_bot_username = temp.U_NAME if hasattr(temp, 'U_NAME') and temp.U_NAME else "Search_Bot"
+
+    poster_token = getattr(info, 'POSTER_BOT_TOKEN', "")
+    if poster_token:
+        poster_token = poster_token.strip() # 🔥 Clean Token Spaces
+        
+    TARGET_CHANNEL = custom_channel_id if custom_channel_id else info.UPDATES_CHANNEL
+    
+    if not TARGET_CHANNEL: 
+        raise Exception("Info.py ya Group settings me koi Target Channel set nahi hai!")
+
+    buttons = [[InlineKeyboardButton("📥 Download Now", url=f"https://t.me/{target_bot_username}?start=")]]
+
+    if group_chat_id:
+        settings = await db.get_group_settings(group_chat_id)
+        mu_settings = settings.get('movie_update', {})
+        if mu_settings.get('group_link'):
+            buttons.append([InlineKeyboardButton("👥 Group", url=mu_settings['group_link'])])
+        footer_btns = mu_settings.get('footer', [])
+        if footer_btns:
+            buttons.append([InlineKeyboardButton(btn['text'], url=btn['url']) for btn in footer_btns])
+    
+    try:
+        if poster_token:
+            api_url = f"https://api.telegram.org/bot{poster_token}/sendPhoto"
+            raw_inline_keyboard = [[{"text": btn.text, "url": btn.url} for btn in row] for row in buttons]
+            payload = {
+                "chat_id": TARGET_CHANNEL, 
+                "photo": poster_url, 
+                "caption": caption_html,
+                "parse_mode": "HTML", 
+                "reply_markup": json.dumps({"inline_keyboard": raw_inline_keyboard})
+            }
+            timeout = aiohttp.ClientTimeout(total=60)
+            connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
+            async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+                resp = await session.post(api_url, json=payload)
+                if resp.status != 200:
+                    err_msg = await resp.text()
+                    raise Exception(f"TELEGRAM ERROR: {err_msg}")
+        else:
+            caption_md = caption_html.replace("<b>", "**").replace("</b>", "**")
+            sent_msg = await client.send_photo(chat_id=TARGET_CHANNEL, photo=poster_url, caption=caption_md, reply_markup=InlineKeyboardMarkup(buttons))
+            if sent_msg:
+                asyncio.create_task(add_poster_reactions(client, TARGET_CHANNEL, sent_msg.id))
+        return True
+    except Exception as e:
+        print(f"❌ Test Post Error: {e}")
+        raise e
+
+# ==============================================================================
+# 🔗 DEEP-LINK CATCHER (Main Bot se aane wala Test Post)
+# ==============================================================================
+@Client.on_message(filters.command("start") & filters.private, group=-1)
+async def deep_link_test_post(client, message):
+    if len(message.command) > 1 and message.command[1].startswith("testpost_"):
+        # 🔥 FIX: Yahan se ADMIN check hata diya gaya hai taaki redirect directly kaam kare!
+        chat_id = int(message.command[1].split("_")[1])
+        m = await message.reply("⏳ Command received from Main Bot! Running Test Post...")
+        
+        try:
+            settings = await db.get_group_settings(chat_id)
+            mu = settings.get('movie_update', {})
+            active_channels = [ch for ch in mu.get('slots', {}).values() if ch is not None]
+            
+            if not active_channels:
+                await m.edit("❌ No slots set! Pehle Group Settings me channel add karein.")
+                raise StopPropagation
+                
+            success_count = 0
+            error_logs = ""
+            for channel in active_channels:
+                try:
+                    await post_trending_poster(client, custom_channel_id=channel, group_chat_id=chat_id)
+                    success_count += 1
+                except Exception as e:
+                    error_logs += f"\n• `{channel}`: {str(e)}"
+                    
+            if success_count > 0:
+                await m.edit(f"✅ **Test successful!**\nPosted to {success_count}/{len(active_channels)} channel(s) from Database.")
             else:
-                uri += "?minPoolSize=10&maxPoolSize=100"
-
-        # Connects to the User Database Cluster
-        self._client = motor.motor_asyncio.AsyncIOMotorClient(uri)
-        self.db = self._client[database_name]
-        self.users = self.db.users
-        self.groups = self.db.groups
-        self.banned = self.db.banned 
-        self.fsub_pending = self.db.fsub_pending
-        self.warnings = self.db.warnings 
-        
-        # 👇 For Poster & Tutorial Settings
-        self.global_settings = self.db.global_settings 
-
-    async def add_user(self, id):
-        user = await self.users.find_one({'id': int(id)})
-        if not user:
-            await self.users.insert_one({'id': int(id)})
-
-    # ==================================================================
-    # 💎 REFERRAL & PREMIUM SYSTEM METHODS
-    # ==================================================================
-
-    async def get_user_data(self, user_id):
-        return await self.users.find_one({'id': int(user_id)})
-
-    async def update_referral_stats(self, referrer_id, points=10):
-        await self.users.update_one(
-            {'id': int(referrer_id)},
-            {'$inc': {'referral_points': points}},
-            upsert=True
-        )
-
-    async def get_referral_points(self, user_id):
-        user = await self.users.find_one({'id': int(user_id)})
-        return user.get('referral_points', 0) if user else 0
-
-    async def claim_premium_reward(self, user_id, cost_points, duration_seconds):
-        user = await self.users.find_one({'id': int(user_id)})
-        current_points = user.get('referral_points', 0) if user else 0
-        
-        if current_points < cost_points:
-            return False, 0
-            
-        current_time = time.time()
-        
-        current_expiry = user.get('premium_expiry', 0)
-        if current_expiry > current_time:
-            new_expiry = current_expiry + duration_seconds
-        else:
-            new_expiry = current_time + duration_seconds
-            
-        await self.users.update_one(
-            {'id': int(user_id)},
-            {
-                '$set': {'premium_expiry': new_expiry},
-                '$inc': {'referral_points': -cost_points}
-            }
-        )
-        return True, new_expiry
-
-    async def is_user_premium(self, user_id):
-        user = await self.users.find_one({'id': int(user_id)})
-        if not user: return False
-        
-        expiry = user.get('premium_expiry', 0)
-        if expiry > time.time():
-            return True
-        return False
-        
-    async def get_premium_status(self, user_id):
-        user = await self.users.find_one({'id': int(user_id)})
-        if not user: return False, "No Subscription"
-        
-        expiry = user.get('premium_expiry', 0)
-        if expiry > time.time():
-            remaining = int(expiry - time.time())
-            days = remaining // 86400
-            return True, f"{days} Days remaining"
-        return False, "Expired"
-
-    # ==================================================================
-    # 👑 MANUAL ADMIN PREMIUM SYSTEM
-    # ==================================================================
-    async def add_premium_time(self, user_id, duration_seconds):
-        user = await self.users.find_one({'id': int(user_id)})
-        current_time = time.time()
-        current_expiry = user.get('premium_expiry', 0) if user else 0
-
-        if current_expiry > current_time:
-            new_expiry = current_expiry + duration_seconds
-        else:
-            new_expiry = current_time + duration_seconds
-
-        await self.users.update_one(
-            {'id': int(user_id)},
-            {'$set': {'premium_expiry': new_expiry}},
-            upsert=True
-        )
-        return new_expiry
-
-    async def remove_premium(self, user_id):
-        await self.users.update_one(
-            {'id': int(user_id)},
-            {'$set': {'premium_expiry': 0}}
-        )
-
-    # ==================================================================
-    # ⚙️ GROUP MANAGEMENT
-    # ==================================================================
-
-    async def add_group(self, id, title):
-        default_settings = {
-            'id': int(id),
-            'earning_method': 'shortlink', 
-            'shortener_mode': 'dynamic',   
-            'shorteners': {},              
-            'fsub_channels': {},           
-            'is_shortlink_active': True,
-            'result_mode': 'hybrid',        
-            'result_page_limit': 10,        
-            'auto_reaction': False,         
-            'auto_delete_time': 300,        
-            'auto_delete_user_msg': False,  
-            'delete_thanks_msg': True,      
-            'welcome_enabled': True,       
-            'welcome_mode': 'default',     
-            'custom_welcome_text': None,   
-            'custom_welcome_photo': None,  
-            'antispam_enabled': False,      
-            'antispam_action': 'mute',      
-            'mute_duration': 600,           
-            'automention_enabled': True,     
-            'mention_interval': 300,         
-            'last_mention_time': 0,          
-            'pending_mentions': [],          
-            'autopost_enabled': False,      
-            'autopost_interval': 1800,      
-            'last_autopost_time': 0,        
-            'autopost_text': None,          
-            'autopost_image': None,         
-            'autopost_media_id': None,      
-            'autopost_media_type': None,    
-            'autopost_del_time': 60,       
-            'autopost_buttons': {},         
-            'admin_free_access': False,     
-            'daily_stats_notify': True,     
-            'stats': {},                    
-            'caption_url': None,
-            'caption_btn_text': None,
-            'caption_btn_url': None,
-            'howto_url': None,
-            'group_link': None,
-            'referral_enabled': True,       
-            'referral_target': 5,           
-            'referral_reward_time': 2592000, 
-            'time_dynamic': 86400,
-            'time_smart': 86400,
-            'time_together': 604800,       
-            'time_together_3': 86400,      
-            'time_gap1': 300,
-            'time_gap2': 300,
-            'movie_update': {
-                'is_active': True,
-                'slots': {'1': None, '2': None, '3': None},
-                'group_link': None,
-                'footer': [] 
-            }
-        }
-        
-        await self.groups.update_one(
-            {'id': int(id)}, 
-            {
-                '$setOnInsert': default_settings,
-                '$set': {'title': title}
-            }, 
-            upsert=True
-        )
-
-    # --- ⚙️ GROUP SETTINGS HELPERS (WITH CACHING) ---
-    
-    async def get_group_settings(self, id):
-        chat_id = int(id)
-        
-        if chat_id in SETTINGS_CACHE:
-            return SETTINGS_CACHE[chat_id]
-            
-        settings = await self.groups.find_one({'id': chat_id})
-        
-        if settings:
-            SETTINGS_CACHE[chat_id] = settings
-            
-        return settings
-
-    async def update_group_settings(self, id, settings):
-        chat_id = int(id)
-        
-        # 🔥 FIX 1: Prevent MongoDB crash if full document is passed
-        if '_id' in settings:
-            del settings['_id']
-            
-        await self.groups.update_one({'id': chat_id}, {'$set': settings})
-        
-        # 🔥 FIX 2: Hamesha cache delete karein taaki fresh data turant load ho
-        if chat_id in SETTINGS_CACHE:
-            del SETTINGS_CACHE[chat_id]
-
-    # --- 📊 DAILY STATS HELPERS ---
-
-    def get_today_date(self):
-        return datetime.datetime.now().strftime("%Y-%m-%d")
-
-    async def update_daily_stats(self, chat_id, field, count=1, domain=None):
-        today = self.get_today_date()
-        
-        if domain:
-            safe_domain = domain.replace('.', '_')
-            key = f"stats.{today}.shorteners.{safe_domain}.{field}"
-            await self.groups.update_one(
-                {'id': int(chat_id)},
-                {'$inc': {key: count}},
-                upsert=True
-            )
-        else:
-            key = f"stats.{today}.{field}"
-            await self.groups.update_one(
-                {'id': int(chat_id)},
-                {'$inc': {key: count}},
-                upsert=True
-            )
-
-    async def get_daily_stats(self, chat_id, date_str):
-        group = await self.groups.find_one({'id': int(chat_id)})
-        if group and 'stats' in group:
-            return group['stats'].get(date_str, {})
-        return {}
-
-    async def get_all_groups_stats(self, date_str):
-        cursor = self.groups.find({f"stats.{date_str}": {"$exists": True}})
-        results = []
-        async for group in cursor:
-            stats = group['stats'][date_str]
-            stats['title'] = group.get('title', 'Unknown')
-            stats['id'] = group['id']
-            results.append(stats)
-        return results
-
-    async def get_group_stats_by_date(self, chat_id, date_str):
-        group = await self.groups.find_one({'id': int(chat_id)})
-        if group and 'stats' in group:
-            return group['stats'].get(date_str, None)
-        return None
-
-    # --- 📰 AUTO POST HELPERS ---
-
-    async def set_autopost_button(self, chat_id, slot, text, url):
-        key = f"autopost_buttons.{slot}"
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$set': {key: {'text': text, 'url': url}}}
-        )
-        if int(chat_id) in SETTINGS_CACHE:
-             del SETTINGS_CACHE[int(chat_id)]
-
-
-    async def remove_autopost_button(self, chat_id, slot):
-        key = f"autopost_buttons.{slot}"
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$unset': {key: ""}}
-        )
-        if int(chat_id) in SETTINGS_CACHE: del SETTINGS_CACHE[int(chat_id)]
-
-    async def reset_autopost_content(self, chat_id):
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$set': {
-                'autopost_text': None, 
-                'autopost_image': None, 
-                'autopost_media_id': None,    
-                'autopost_media_type': None,  
-                'autopost_buttons': {}
-            }}
-        )
-        if int(chat_id) in SETTINGS_CACHE: del SETTINGS_CACHE[int(chat_id)]
-
-    # --- 📣 AUTO MENTION HELPERS ---
-
-    async def add_pending_mention(self, chat_id, user_id):
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$addToSet': {'pending_mentions': int(user_id)}}
-        )
-
-    async def get_pending_mentions(self, chat_id):
-        group = await self.groups.find_one({'id': int(chat_id)})
-        return group.get('pending_mentions', []) if group else []
-
-    async def remove_pending_mentions(self, chat_id, user_ids):
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$pull': {'pending_mentions': {'$in': user_ids}}}
-        )
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$set': {'last_mention_time': time.time()}}
-        )
-
-    # --- 🛡️ ANTI-SPAM WARNING MANAGEMENT ---
-
-    async def get_spam_warnings(self, chat_id, user_id):
-        doc = await self.warnings.find_one({"chat_id": int(chat_id), "user_id": int(user_id)})
-        return doc['count'] if doc else 0
-
-    async def add_spam_warning(self, chat_id, user_id):
-        await self.warnings.update_one(
-            {"chat_id": int(chat_id), "user_id": int(user_id)},
-            {"$inc": {"count": 1}},
-            upsert=True
-        )
-        return await self.get_spam_warnings(chat_id, user_id)
-
-    async def reset_spam_warnings(self, chat_id, user_id):
-        await self.warnings.delete_one({"chat_id": int(chat_id), "user_id": int(user_id)})
-
-    # --- SHORTENER MANAGEMENT ---
-    async def add_shortener(self, chat_id, slot, site, api):
-        key = f"shorteners.{slot}"
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$set': {key: {'site': site, 'api': api}}}
-        )
-        if int(chat_id) in SETTINGS_CACHE: del SETTINGS_CACHE[int(chat_id)]
-
-    async def remove_shortener(self, chat_id, slot):
-        key = f"shorteners.{slot}"
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$unset': {key: ""}}
-        )
-        if int(chat_id) in SETTINGS_CACHE: del SETTINGS_CACHE[int(chat_id)]
-
-    # --- 🔒 FSUB CHANNEL MANAGEMENT ---
-    
-    async def update_fsub_channel(self, chat_id, slot, channel_id):
-        try:
-            group = await self.groups.find_one({'id': int(chat_id)})
-            if group:
-                raw_data = group.get('fsub_channels')
-                if isinstance(raw_data, list):
-                    await self.groups.update_one(
-                        {'id': int(chat_id)}, 
-                        {'$set': {'fsub_channels': {}}}
-                    )
+                await m.edit(f"❌ **Test Failed!**\n{error_logs}")
+                
         except Exception as e:
-            pass
-
-        val_to_save = channel_id
-        if slot != '5':
-            try: val_to_save = int(channel_id)
-            except: pass
-
-        key = f"fsub_channels.{slot}"
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$set': {key: val_to_save}},
-            upsert=True
-        )
-        if int(chat_id) in SETTINGS_CACHE: del SETTINGS_CACHE[int(chat_id)]
-
-    async def remove_fsub_channel(self, chat_id, slot):
-        key = f"fsub_channels.{slot}"
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$unset': {key: ""}}
-        )
-        if int(chat_id) in SETTINGS_CACHE: del SETTINGS_CACHE[int(chat_id)]
-
-    async def remove_all_fsub_channels(self, chat_id):
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$unset': {'fsub_channels': ""}} 
-        )
-        if int(chat_id) in SETTINGS_CACHE: del SETTINGS_CACHE[int(chat_id)]
-
-    # --- 📊 STATS & BAN LOGIC ---
-
-    async def total_users_count(self):
-        return await self.users.count_documents({})
-
-    async def total_groups_count(self):
-        return await self.groups.count_documents({})
-
-    async def get_banned(self):
-        users = []
-        chats = []
-        async for banned_user in self.banned.find({"type": "user"}):
-            users.append(banned_user["id"])
-        async for banned_chat in self.banned.find({"type": "chat"}):
-            chats.append(banned_chat["id"])
-        return users, chats
-
-    async def add_ban(self, id, type="user"):
-        is_exist = await self.banned.find_one({"id": int(id), "type": type})
-        if not is_exist:
-            await self.banned.insert_one({"id": int(id), "type": type})
-
-    async def remove_ban(self, id, type="user"):
-        await self.banned.delete_one({"id": int(id), "type": type})
-
-    # --- 🔒 ADVANCED VERIFICATION SYSTEM ---
-    
-    async def get_verify_status(self, user_id, chat_id):
-        user = await self.users.find_one({'id': int(user_id)})
-        if user:
-            all_verifications = user.get('verify_status', {})
-            if isinstance(all_verifications, (int, float)): return False
-
-            chat_data = all_verifications.get(str(chat_id), {})
-            if isinstance(chat_data, (int, float)): return False
-
-            return chat_data.get('0', 0) > time.time()
+            await m.edit(f"❌ **Error:** {e}")
             
-        return False
+        raise StopPropagation # Ye code ko dusre normal /start trigger hone se rok dega
 
-    async def get_level_time(self, user_id, chat_id, level):
-        user = await self.users.find_one({'id': int(user_id)})
-        if user:
-            all_verifications = user.get('verify_status', {})
-            if isinstance(all_verifications, (int, float)): return 0
-            
-            chat_data = all_verifications.get(str(chat_id), {})
-            if isinstance(chat_data, (int, float)): return 0
-            
-            return chat_data.get(str(level), 0)
-        return 0
+# ==============================================================================
+# 🎮 MANUAL COMMANDS (/post Pushpa)
+# ==============================================================================
 
-    async def update_verify_status(self, user_id, chat_id, level, duration=0, is_reset=False):
-        current_time = time.time()
+@Client.on_message(filters.command("testpost") & filters.user(info.ADMINS))
+async def force_test_post(client, message):
+    m = await message.reply("⏳ TMDB se movie data nikal raha hoon, wait kijiye...")
+    try:
+        await post_trending_poster(client)
+        await m.edit("✅ **Test Post Run!** Check your channel.")
+    except Exception as e:
+        await m.edit(f"❌ **Error:**\n`{e}`")
+
+@Client.on_message(filters.command("post") & filters.user(info.ADMINS))
+async def manual_post_movie(client, message):
+    if len(message.command) < 2:
+        return await message.reply("⚠️ **Sahi syntax:** `/post Movie Name`\nJaise: `/post Pushpa`")
         
-        if is_reset:
-            value = 0 
-        elif duration > 0:
-            value = current_time + duration 
-        else:
-            value = current_time 
-
-        user = await self.users.find_one({'id': int(user_id)})
-        if user:
-            current_status = user.get('verify_status')
-            if isinstance(current_status, (int, float)):
-                await self.users.update_one({'id': int(user_id)}, {'$set': {'verify_status': {}}})
-            elif isinstance(current_status, dict):
-                chat_status = current_status.get(str(chat_id))
-                if isinstance(chat_status, (int, float)):
-                    await self.users.update_one({'id': int(user_id)}, {'$set': {f'verify_status.{str(chat_id)}': {}}})
-
-        key_name = f"verify_status.{str(chat_id)}.{str(level)}"
-        await self.users.update_one(
-            {'id': int(user_id)},
-            {'$set': {key_name: value}},
-            upsert=True
-        )
-
-    # --- 🔥 ADVANCED FSUB PENDING LOGIC ---
+    query = message.text.split(" ", 1)[1]
+    wait_msg = await message.reply(f"⏳ '{query}' dhoondh raha hoon...")
     
-    async def add_pending_request(self, user_id, channel_id):
-        try:
-            await self.fsub_pending.update_one(
-                {'_id': f"{user_id}_{channel_id}"},
-                {'$set': {
-                    'user_id': int(user_id), 
-                    'chat_id': int(channel_id),
-                    'date': time.time()
-                }},
-                upsert=True
-            )
-        except Exception as e:
-            print(f"Error adding pending request: {e}")
+    search_url = f"https://api.themoviedb.org/3/search/multi?api_key={info.TMDB_API_KEY}&query={query}"
+    
+    timeout = aiohttp.ClientTimeout(total=30)
+    connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        async with session.get(search_url) as resp:
+            data = await resp.json()
+            results = data.get("results", [])
+            if not results: return await wait_msg.edit("❌ Aisi koi movie/series nahi mili.")
+                
+            media = next((m for m in results if m.get("media_type") in ["movie", "tv"]), None)
+            if not media: return await wait_msg.edit("❌ Koi valid movie nahi mili.")
+                
+            media_id = str(media['id'])
+            media_type = media.get('media_type', 'movie')
+            detail_url = f"https://api.themoviedb.org/3/tv/{media_id}?api_key={info.TMDB_API_KEY}" if media_type == 'tv' else f"https://api.themoviedb.org/3/movie/{media_id}?api_key={info.TMDB_API_KEY}"
+            
+            async with session.get(detail_url) as detail_resp:
+                details = await detail_resp.json()
+                
+    title = details.get("title") or details.get("name", "Unknown")
+    year = (details.get("release_date") or details.get("first_air_date", ""))[:4]
+    rating = round(details.get("vote_average", 0.0), 1)
+    genres = ", ".join([g["name"] for g in details.get("genres", [])])
+    poster_path = details.get("poster_path")
+    poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "https://graph.org/file/4d61886e61dfa37a25945.jpg"
+    type_tag = "#WEB_SERIES" if media_type == 'tv' else "#MOVIE"
 
-    async def remove_pending_request(self, user_id, channel_id):
-        try:
-            await self.fsub_pending.delete_one({'_id': f"{user_id}_{channel_id}"})
-        except Exception as e:
-            print(f"Error removing pending request: {e}")
+    caption_html = (
+        f"📥 New {type_tag} Added\n\n"
+        f"✨ <b>TITLE :</b> <code>{title} {year}</code>\n"
+        f"───•✧•───\n\n"
+        f"🎭 <b>GENRES :</b> {genres if genres else 'Drama, Action'}\n"
+        f"📺 <b>OTT :</b> N/A\n"
+        f"🎞 <b>QUALITY :</b> HD\n"
+        f"🎧 <b>AUDIO :</b> Hindi\n"
+        f"🔥 <b>RATING :</b> {rating}\n\n"
+        f"───•✧•───"
+    )
 
-    async def is_user_pending(self, user_id, channel_id):
-        try:
-            found = await self.fsub_pending.find_one({'_id': f"{user_id}_{channel_id}"})
-            return bool(found)
-        except:
-            return False
+    second_bot = getattr(info, 'FILE_STORE_BOT', None)
+    if second_bot:
+        target_bot_username = second_bot.replace("@", "")
+    else:
+        target_bot_username = temp.U_NAME if hasattr(temp, 'U_NAME') and temp.U_NAME else "Search_Bot"
 
-    # ✅ REQUIRED FOR "RESET SETTINGS" FEATURE
-    async def reset_group_settings(self, chat_id):
-        default_settings = {
-            'earning_method': 'shortlink', 
-            'shortener_mode': 'dynamic',   
-            'shorteners': {},              
-            'fsub_channels': {},           
-            'is_shortlink_active': True,
-            'result_mode': 'button',
-            'result_page_limit': 10,
-            'auto_reaction': False,
-            'auto_delete_time': 300,
-            'auto_delete_user_msg': False,
-            'delete_thanks_msg': True,
-            'welcome_enabled': True,
-            'welcome_mode': 'default',
-            'custom_welcome_text': None,
-            'custom_welcome_photo': None,
-            'antispam_enabled': False,
-            'antispam_action': 'mute',
-            'mute_duration': 600,
-            'automention_enabled': True,
-            'mention_interval': 300,
-            'pending_mentions': [],
-            'autopost_enabled': False,
-            'autopost_interval': 1800,
-            'autopost_text': None,
-            'autopost_image': None,
-            'autopost_media_id': None,     
-            'autopost_media_type': None,   
-            'autopost_del_time': 60,      
-            'autopost_buttons': {},
-            'admin_free_access': False,
-            'daily_stats_notify': True,
-            'caption_url': None,
-            'caption_btn_text': None,
-            'caption_btn_url': None,
-            'howto_url': None,
-            'group_link': None,
-            'referral_enabled': True,       
-            'referral_target': 5,           
-            'referral_reward_time': 2592000,
-            'movie_update': {
-                'is_active': True,
-                'slots': {'1': None, '2': None, '3': None},
-                'group_link': None,
-                'footer': [] 
+    poster_token = getattr(info, 'POSTER_BOT_TOKEN', "")
+    if poster_token:
+        poster_token = poster_token.strip()
+        
+    TARGET_CHANNEL = getattr(info, 'UPDATES_CHANNEL', None)
+
+    if not TARGET_CHANNEL: return await wait_msg.edit("❌ **Error:** info.py me UPDATES_CHANNEL nahi hai.")
+
+    try:
+        if poster_token:
+            api_url = f"https://api.telegram.org/bot{poster_token}/sendPhoto"
+            payload = {
+                "chat_id": TARGET_CHANNEL, "photo": poster_url, "caption": caption_html, "parse_mode": "HTML",
+                "reply_markup": json.dumps({"inline_keyboard": [[{"text": "📥 Download Now", "url": f"https://t.me/{target_bot_username}?start="}]]})
             }
-        }
-        
-        await self.groups.update_one(
-            {'id': int(chat_id)},
-            {'$set': default_settings}
-        )
-        if int(chat_id) in SETTINGS_CACHE:
-            del SETTINGS_CACHE[int(chat_id)]
+            timeout_api = aiohttp.ClientTimeout(total=60)
+            connector_api = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
+            async with aiohttp.ClientSession(timeout=timeout_api, connector=connector_api) as session: 
+                resp = await session.post(api_url, json=payload)
+                if resp.status != 200:
+                    err_msg = await resp.text()
+                    raise Exception(f"TELEGRAM ERROR: {err_msg}")
+        else:
+            caption_md = caption_html.replace("<b>", "**").replace("</b>", "**")
+            buttons = [[InlineKeyboardButton("📥 Download Now", url=f"https://t.me/{target_bot_username}?start=")]]
+            sent_msg = await client.send_photo(chat_id=TARGET_CHANNEL, photo=poster_url, caption=caption_md, reply_markup=InlineKeyboardMarkup(buttons))
+            if sent_msg:
+                asyncio.create_task(add_poster_reactions(client, TARGET_CHANNEL, sent_msg.id))
+            
+        await wait_msg.edit(f"✅ **SUCCESS:** '{title}' manual post done!")
+    except Exception as e:
+        await wait_msg.edit(f"❌ **ERROR:** `{e}`")
 
-# ✅ INITIALIZATION
-db = UserChatDB(USER_DB_URI, DATABASE_NAME)
+# ==============================================================================
+# ⏱️ THE MASTER BROADCAST LOOP
+# ==============================================================================
+
+async def start_auto_poster(client):
+    await asyncio.sleep(60) 
+    
+    poster_token = getattr(info, 'POSTER_BOT_TOKEN', "")
+    my_token = getattr(info, 'BOT_TOKEN', "")
+    
+    if poster_token and poster_token.strip() != my_token.strip():
+        print("🛑 [Auto-Poster] Main Bot will skip TMDB loop. Second Bot will handle it independently.")
+        return 
+
+    print("🎬 [Auto-Poster] Poster Engine Activated on this Bot!")
+
+    while True:
+        try:
+            # ✅ FIX: Fetching from UserChats DB
+            posted_data = await db.global_settings.find_one({"_id": "posted_movies"})
+            posted_ids = posted_data.get("ids", []) if posted_data else []
+
+            media, is_mega_hit = await get_fresh_or_mega_trending(posted_ids)
+            
+            if media:
+                media_id = str(media['id'])
+                media_type = media.get('media_type', 'movie')
+                
+                detail_url = f"https://api.themoviedb.org/3/tv/{media_id}?api_key={info.TMDB_API_KEY}" if media_type == 'tv' else f"https://api.themoviedb.org/3/movie/{media_id}?api_key={info.TMDB_API_KEY}"
+                
+                timeout = aiohttp.ClientTimeout(total=30)
+                connector = aiohttp.TCPConnector(ssl=False, family=socket.AF_INET)
+                async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+                    async with session.get(detail_url) as resp:
+                        details = await resp.json()
+
+                title = details.get("title") or details.get("name", "Unknown")
+                year = (details.get("release_date") or details.get("first_air_date", ""))[:4]
+                rating = round(details.get("vote_average", 0.0), 1)
+                genres = ", ".join([g["name"] for g in details.get("genres", [])])
+                poster_path = details.get("poster_path")
+                poster_url = f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else "https://graph.org/file/4d61886e61dfa37a25945.jpg"
+
+                type_tag = "#WEB_SERIES" if media_type == 'tv' else "#MOVIE"
+                header_tag = "🔥 STILL TRENDING" if is_mega_hit else "📥 New"
+                
+                caption_html = (
+                    f"{header_tag} {type_tag} Added\n\n"
+                    f"✨ <b>TITLE :</b> <code>{title} {year}</code>\n"
+                    f"───•✧•───\n\n"
+                    f"🎭 <b>GENRES :</b> {genres if genres else 'Drama, Action'}\n"
+                    f"📺 <b>OTT :</b> N/A\n"
+                    f"🎞 <b>QUALITY :</b> HD\n"
+                    f"🎧 <b>AUDIO :</b> Hindi\n"
+                    f"🔥 <b>RATING :</b> {rating}\n\n"
+                    f"───•✧•───"
+                )
+
+                second_bot_username = getattr(info, 'FILE_STORE_BOT', None)
+                target_bot = second_bot_username.replace("@", "") if second_bot_username else (temp.U_NAME if hasattr(temp, 'U_NAME') and temp.U_NAME else "Search_Bot")
+                
+                buttons = [[InlineKeyboardButton("📥 Download Now", url=f"https://t.me/{target_bot}?start=")]]
+
+                async def broadcast_msg(channel_id, custom_btns):
+                    try:
+                        sent_msg = await client.send_photo(
+                            chat_id=channel_id, 
+                            photo=poster_url, 
+                            caption=caption_html.replace("<b>", "**").replace("</b>", "**"), 
+                            reply_markup=InlineKeyboardMarkup(custom_btns)
+                        )
+                        print(f"🚀 Broadcasted to {channel_id}")
+                        if sent_msg:
+                            asyncio.create_task(add_poster_reactions(client, channel_id, sent_msg.id))
+                            
+                    except Exception as e:
+                        print(f"❌ Post Failed for {channel_id}: {e}")
+
+                if getattr(info, 'UPDATES_CHANNEL', None):
+                    await broadcast_msg(info.UPDATES_CHANNEL, buttons)
+
+                async for group in db.groups.find({}):
+                    mu = group.get('movie_update', {})
+                    if mu.get('is_active'):
+                        slots = mu.get('slots', {})
+                        active_chs = [ch for ch in slots.values() if ch]
+                        
+                        grp_buttons = list(buttons) 
+                        if mu.get('group_link'):
+                            grp_buttons.append([InlineKeyboardButton("👥 Group", url=mu['group_link'])])
+                        if mu.get('footer'):
+                            grp_buttons.append([InlineKeyboardButton(btn['text'], url=btn['url']) for btn in mu['footer']])
+
+                        for ch in active_chs:
+                            await asyncio.sleep(2) 
+                            await broadcast_msg(ch, grp_buttons)
+
+                if media_id not in posted_ids: posted_ids.append(media_id)
+                if len(posted_ids) > 50: posted_ids.pop(0)
+                
+                # ✅ FIX: Updating UserChats DB
+                await db.global_settings.update_one({"_id": "posted_movies"}, {"$set": {"ids": posted_ids}}, upsert=True)
+
+        except Exception as e:
+            print(f"Poster Loop Error: {e}")
+        
+        await asyncio.sleep(3600)
